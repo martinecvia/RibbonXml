@@ -14,12 +14,8 @@ using System.Diagnostics;
 
 #region O_PROGRAM_DETERMINE_CAD_PLATFORM 
 #if ZWCAD
-using AcApp = ZwSoft.ZwCAD.ApplicationServices;
-using ZwSoft.ZwCAD.EditorInput;
 using ZwSoft.Windows;
 #else
-using AcApp = Autodesk.AutoCAD.ApplicationServices;
-using Autodesk.AutoCAD.EditorInput;
 #if !NET8_0_OR_GREATER
 using Autodesk.Internal.Windows;
 #endif
@@ -32,25 +28,26 @@ using RibbonXml.Items.CommandItems;
 
 namespace RibbonXml
 {
-    public class RibbonXml
+    public partial class RibbonXml
     {
         public const string RibbonTab__Prefix = "RP_TAB_";  // Our prefix for tabs. so we can distinguish
                                                             // other tab's from AutoCAD.
                                                             // This also prevents using the same name from different applications.
         #region CONSTRUCTOR
-        private readonly Assembly _lsAssembly;
+        // Assemblies searched for embedded ribbon XML, the first one is the assembly that built this instance
+        private readonly IReadOnlyList<Assembly> _lsAssemblies;
         private readonly IReadOnlyDictionary<string, string> _hwControllers;
         private readonly IReadOnlyDictionary<string, CommandHandler> _hwHandlers;
         private readonly Dictionary<string, BitmapImage> _mlImages;
         private readonly string _tPCommandHandler;
         internal RibbonXml(
-            Assembly lsAssembly,
+            IReadOnlyList<Assembly> lsAssemblies,
             Dictionary<string, string> hwControllers,
             Dictionary<string, CommandHandler> hwHandlers,
             Dictionary<string, BitmapImage> mlImages,
             string hWCommandHandler = null)
         {
-            _lsAssembly = lsAssembly;
+            _lsAssemblies = lsAssemblies;
             _hwControllers = hwControllers;
             _hwHandlers = hwHandlers;
             _mlImages = mlImages;
@@ -58,9 +55,6 @@ namespace RibbonXml
         }
         #endregion
 
-        private readonly Dictionary<string, ContextualRibbonTab> _activeContextualTabs = new Dictionary<string, ContextualRibbonTab>();
-        private readonly Dictionary<Tuple<string, string>, Func<SelectionSet, bool>> _contextualTabConditions
-            = new Dictionary<Tuple<string, string>, Func<SelectionSet, bool>>();
         private readonly List<RibbonTab> _tabs = new List<RibbonTab>();
 
         private RibbonControl Ribbon => ComponentManager.Ribbon;
@@ -74,47 +68,56 @@ namespace RibbonXml
         public RibbonTab CreateTab(string tabId, string tabName = null, string tabDescription = null)
             => CreateTab<RibbonTab>(tabId, tabName, tabDescription);
 
-        public ContextualRibbonTab CreateContextualTab(string tabId, string tabName = null, string tabDescription = null)
-            => CreateContextualTab<ContextualRibbonTab>(tabId, tabName, tabDescription);
-
-        public ContextualRibbonTab CreateContextualTab(string tabId,
-            Func<SelectionSet, bool> onSelectionMatch,
-            string tabName = null,
-            string tabDescription = null)
+        /// <summary>
+        /// Creates tabs from XML files saved on disk (not embedded), e.g. user defined ribbons.
+        /// Tab Id is the file name, contextual tab is decided by the IsContextualTab attribute in the XML.
+        /// Call it after all embedded tabs are created.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// Thrown when a file can't be deserialized or its Id or Name collides with an existing tab.
+        /// Files processed before the failing one stay loaded.
+        /// </exception>
+        /// <param name="directory">Directory to search, <c>null</c> = directory of the assembly that built this instance.</param>
+        /// <param name="searchPattern">File mask of loaded XML files.</param>
+        public void CreateTabsFromDirectory(string dir = null, string searchPattern = "rp_*.xml")
         {
-            ContextualRibbonTab tab = CreateContextualTab<ContextualRibbonTab>(tabId, tabName, tabDescription);
-            if (onSelectionMatch != null)
+            dir = dir ?? Path.GetDirectoryName(_lsAssemblies[0].Location);
+            if (Ribbon == null || string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            try
             {
-                var selectionId = Tuple.Create(tab.Id, $"Selection={onSelectionMatch.GetHashCode()})");
-                if (_contextualTabConditions.Count == 0)
-                    AcApp.Core.Application.DocumentManager.MdiActiveDocument.ImpliedSelectionChanged += OnSelectionChanged;
-                if (!_contextualTabConditions.ContainsKey(selectionId))
-                    _contextualTabConditions.Add(selectionId, onSelectionMatch);
+                foreach (string lsFile in Directory.GetFiles(dir, searchPattern))
+                {
+                    string tabId = Path.GetFileNameWithoutExtension(lsFile);
+                    RibbonTabDef tabDef;
+                    try
+                    {
+                        using (FileStream stream = File.OpenRead(lsFile))
+                            tabDef = DeserializeTab(stream);
+                    }
+                    catch (Exception exception)
+                    {
+                        throw new InvalidOperationException($"Ribbon file '{lsFile}' can't be loaded.", exception);
+                    }
+                    RibbonTab duplicate = Ribbon.Tabs.FirstOrDefault(t => t.Id == RibbonTab__Prefix + tabId
+                        || (!string.IsNullOrEmpty(tabDef.Name) && t.Name == tabDef.Name));
+                    if (duplicate != null)
+                        throw new InvalidOperationException($"Ribbon file '{lsFile}' was not loaded, " +
+                            $"tab with the same Id or Name already exists (Id='{duplicate.Id}', Name='{duplicate.Name}').");
+                    if (!tabDef.IsContextualTab)
+                    {
+                        CreateTab<RibbonTab>(tabId, tabDef, null);
+                        continue;
+                    }
+                    ContextualRibbonTab tab = CreateTab<ContextualRibbonTab>(tabId, tabDef, null);
+                    tab.IsVisible = false;
+                    tab.IsContextualTab = true;
+                    ApplyOlderTheme(tab);
+                }
             }
-            return tab;
-        }
-
-        private volatile bool _hasContextual = false;
-        public T CreateContextualTab<T>(string tabId,
-                                        string tabName = null,
-                                        string tabDescription = null) where T : ContextualRibbonTab, new()
-        {
-            string Id = tabId ?? throw new ArgumentNullException(nameof(tabId));
-            T tab = (T)Ribbon?.Tabs?
-                .FirstOrDefault(t => t is T _contextualTab && t.Id == RibbonTab__Prefix + Id);
-            if (tab != null)
-                return tab;
-            tab = CreateTab<T>(tabId, tabName, tabDescription);
-            tab.IsVisible = false;
-            tab.IsContextualTab = true;
-            ApplyOlderTheme(tab);
-            // This protects stack agains multiple instances of Idle event registration
-            if (!_hasContextual)
+            catch (Exception exception)
             {
-                AcApp.Core.Application.Idle += OnApplicationIdle;
-                _hasContextual = true;
+                throw new InvalidOperationException($"Ribbon files from directory '{dir}' can't be loaded.", exception);
             }
-            return tab;
         }
 
         #region INTERNALS
@@ -128,6 +131,26 @@ namespace RibbonXml
             // Resource was not found, but fallback was registered, returns fallback
             if (ptr._mlImages.TryGetValue(resourceName, out BitmapImage var0))
                 return var0;
+            // External image on disk (absolute path or relative to the DLL), loaded once and cached under the given path
+            try
+            {
+                string lsPath = Path.IsPathRooted(resourceName)
+                    ? resourceName
+                    : Path.Combine(Path.GetDirectoryName(ptr._lsAssemblies[0].Location) ?? string.Empty, resourceName);
+                if (File.Exists(lsPath))
+                {
+                    BitmapImage bitMap = new BitmapImage();
+                    bitMap.BeginInit();
+                    bitMap.UriSource = new Uri(Path.GetFullPath(lsPath), UriKind.Absolute);
+                    bitMap.CacheOption = BitmapCacheOption.OnLoad;
+                    bitMap.CreateOptions = BitmapCreateOptions.PreservePixelFormat;
+                    bitMap.EndInit();
+                    if (bitMap.CanFreeze)
+                        bitMap.Freeze();
+                    ptr._mlImages[resourceName] = bitMap;
+                    return bitMap;
+                }
+            } catch (Exception) { } // Invalid path or not an image, continue with fallback
             if (fallback != null)
             {
                 if (ptr._mlImages.TryGetValue(fallback, out BitmapImage var1))
@@ -180,11 +203,6 @@ namespace RibbonXml
             return new CommandHandler.CommandHandlerDef(command); // Default, which will just execute command
         }
 
-        internal void HideContextualTab(ContextualRibbonTab _contextualTab)
-            => HideContextualTab(_contextualTab.Id);
-        internal void ShowContextualTab(ContextualRibbonTab _contextualTab)
-            => ShowContextualTab(_contextualTab.Id);
-
         #endregion
         #region PRIVATE
         /// <summary>
@@ -207,6 +225,11 @@ namespace RibbonXml
         private T CreateTab<T>(string tabId,
                                string tabName = null,
                                string tabDescription = null) where T : RibbonTab, new()
+            => CreateTab<T>(tabId, tabId == null ? null : LoadResourceRibbon(tabId), tabDescription);
+
+        private T CreateTab<T>(string tabId,
+                               RibbonTabDef tabDef,
+                               string tabDescription) where T : RibbonTab, new()
         {
 #if NON_VOLATILE_MEMORY
             AssertInitialized();
@@ -218,7 +241,6 @@ namespace RibbonXml
             if (tab != null)
                 return tab; // We really don't want to process same tab multiple times,
                             // there is no point in that
-            RibbonTabDef tabDef = LoadResourceRibbon(Id);
             tab = tabDef?.Transform(new T()) ?? new T();
             Ribbon?.Tabs?.Add(tab);
             tab.Id = RibbonTab__Prefix + Id;  // We want to mark these tabs as ours
@@ -295,131 +317,38 @@ namespace RibbonXml
             return tab;
         }
 
+        // Searches embedded XML in all registered assemblies, the first match wins
         private RibbonTabDef LoadResourceRibbon(string resourceName)
         {
-            try
+            foreach (Assembly lsAssembly in _lsAssemblies)
             {
-                string manifestResource = _lsAssembly.GetManifestResourceNames()
-                    .FirstOrDefault(resource => resource.EndsWith($"{resourceName}.xml", StringComparison.OrdinalIgnoreCase));
-                if (manifestResource == null) return default;
-                using (Stream stream = _lsAssembly.GetManifestResourceStream(manifestResource))
+                try
                 {
-                    if (stream == null) return default;
-                    try
-                    {
-                        XmlSerializer serializer = new XmlSerializer(typeof(RibbonTabDef), new XmlRootAttribute("RibbonTab"));
-                        return (RibbonTabDef)serializer.Deserialize(stream);
-                    }
-                    catch (Exception) { return default; }
-                }
-            } catch (Exception) { return default; }
+                    string manifestResource = lsAssembly.GetManifestResourceNames()
+                        .FirstOrDefault(resource => resource.EndsWith($"{resourceName}.xml", StringComparison.OrdinalIgnoreCase));
+                    if (manifestResource == null) continue;
+                    using (Stream stream = lsAssembly.GetManifestResourceStream(manifestResource))
+                        return stream == null ? default : DeserializeTab(stream);
+                } catch (Exception) { return default; }
+            }
+            return default;
         }
 
-        private void HideContextualTab(string _contextualId)
+        // XmlSerializer with XmlRootAttribute generates a new assembly on every construction, so it is cached
+        private static XmlSerializer _tabSerializer;
+        private static RibbonTabDef DeserializeTab(Stream stream)
         {
-            if (_activeContextualTabs.ContainsKey(_contextualId)
-                && _activeContextualTabs[_contextualId] is ContextualRibbonTab _contextualTab)
-            {
-                _contextualTab.ShowReasons.Clear();
-                _activeContextualTabs.Remove(_contextualId);
-                Ribbon?.HideContextualTab(_contextualTab);
-            }
-        }
-
-        private void ShowContextualTab(string _contextualId, string reason = "_manual")
-        {
-            ContextualRibbonTab _contextualTab = (ContextualRibbonTab)Ribbon?.Tabs?.FirstOrDefault(t => t.Id == _contextualId && t is ContextualRibbonTab);
-            if (_contextualTab == null) // We dont need to draw or loop for tabs that does not exists anymore
-                return;
-            _contextualTab.AddShowReason($"Manual({(string.IsNullOrEmpty(reason) ? "_manual" : reason)})");
-            if (!_activeContextualTabs.ContainsKey(_contextualId))
-                _activeContextualTabs.Add(_contextualId, _contextualTab);
-        }
-
-        private void OnSelectionChanged(object sender, EventArgs eventArgs)
-        {
-            if (eventArgs == null)  // Case that happens when AutoCAD's main thread is occupied
-                                    // and event was fired in the middle of cleaning up databases
-                                    // [bug at: Autodesk AutoCAD 2017 #11387]
-                return;
-            AcApp.Document document = AcApp.Core.Application.DocumentManager.MdiActiveDocument;
-            PromptSelectionResult result = document.Editor.SelectImplied();
-            if (result.Status != PromptStatus.OK || result.Value == null || result.Value.Count == 0)
-            {
-                foreach (Tuple<string, string> key in _contextualTabConditions.Keys)
-                {
-                    ContextualRibbonTab _contextualTab = (ContextualRibbonTab)Ribbon?.Tabs?.FirstOrDefault(t => t.Id == key.Item1 && t is ContextualRibbonTab);
-                    if (_contextualTab != null)
-                    {
-                        // No selection is implied
-                        _contextualTab.ShowReasons.RemoveAll(r => r.StartsWith("Selection("));
-                        if (_contextualTab.CanHide)
-                        {
-                            _activeContextualTabs.Remove(key.Item1);
-                            Ribbon?.HideContextualTab(_contextualTab);
-                        }
-                    }
-                }
-                return;
-            }
-            SelectionSet selection = result.Value;
-            if (selection != null)
-            {
-                foreach (KeyValuePair<Tuple<string, string>, Func<SelectionSet, bool>> pair in _contextualTabConditions)
-                {
-                    if (pair.Value == null)
-                        continue; // If for some reason Func<SelectionSet, bool>> will be null during tab creation
-                                  // we will just skip handling this tab and treat it as normal one
-                    ContextualRibbonTab _contextualTab;
-                    if (_activeContextualTabs.TryGetValue(pair.Key.Item1, out ContextualRibbonTab var0)) _contextualTab = var0;
-                    else _contextualTab = (ContextualRibbonTab)Ribbon?.Tabs?.FirstOrDefault(t => t.Id == pair.Key.Item1 && t is ContextualRibbonTab);
-                    if (_contextualTab == null) // We dont need to draw or loop for tabs that does not exists anymore
-                        continue;
-                    if (pair.Value.Invoke(selection))
-                    {
-                        _contextualTab.AddShowReason($"Selection({pair.Key.Item2})");
-                        if (!_activeContextualTabs.ContainsKey(pair.Key.Item1))
-                            _activeContextualTabs.Add(pair.Key.Item1, _contextualTab);
-                    }
-                    else
-                    {
-                        _contextualTab.DelShowReason($"Selection({pair.Key.Item2})");
-                        if (_contextualTab.CanHide)
-                        {
-                            _activeContextualTabs.Remove(pair.Key.Item1);
-                            Ribbon?.HideContextualTab(_contextualTab);
-                        }
-                    }
-                }
-            }
-        }
-
-        private void OnApplicationIdle(object sender, EventArgs eventArgs)
-        {
-            if (eventArgs == null)  // Case that happens when AutoCAD's main thread is occupied
-                                    // and event was fired in the middle of cleaning up databases
-                                    // [bug at: Autodesk AutoCAD 2017 #11387]
-                return;
-            foreach (ContextualRibbonTab _contextualTab in _activeContextualTabs.Values)
-            {
-                if (!_contextualTab.IsContextualTab)
-                {
-                    _contextualTab.IsVisible = true;
-                    _contextualTab.IsContextualTab = true;
-                }
-                if (!_contextualTab.IsVisible)
-                {
-                    Ribbon?.ShowContextualTab(_contextualTab, false, true);
-                    _contextualTab.IsActive = true;
-                }
-            }
+            if (_tabSerializer == null)
+                _tabSerializer = new XmlSerializer(typeof(RibbonTabDef), new XmlRootAttribute("RibbonTab"));
+            return (RibbonTabDef)_tabSerializer.Deserialize(stream);
         }
 
         private RibbonItem ProcessRibbonItem(RibbonItemDef itemDef, RibbonPanelDef panelDef, string cookie,
             int currentDepth = 0) // this signalizes how many hops had happend during reccursion,
                                   // we don't want to be stack-overflowed, so depth is actually checked limited
         {
-            if (currentDepth < 4 || RibbonItemDef.ItemsFactory.ContainsKey(itemDef.GetType()))
+            // Too deep or unsupported item type is ignored
+            if (currentDepth < 4 && RibbonItemDef.ItemsFactory.ContainsKey(itemDef.GetType()))
             {
                 itemDef.Cookie = itemDef.Cookie.Replace("%Parent", cookie);
                 RibbonItem itemRef = itemDef.Transform(RibbonItemDef.ItemsFactory[itemDef.GetType()]());
@@ -471,7 +400,52 @@ namespace RibbonXml
                         }
                         break;
                     case RibbonListButtonDef item:
-
+                        // RibbonMenuButton: položky bez sloupce pro zaškrtávátko a s 32px ikonou z LargeImage.
+                        // RibbonListButton.MenuItemStyle je v AdWindows až od AutoCAD 2024 (ZdWindows ho má) -> nastavuje se přes reflexi.
+                        if (item is RibbonListButtonDef.RibbonMenuButtonDef)
+                        {
+#if ZWCAD
+                            const string cType = "ZwSoft.Private.Windows.RibbonUtil", ccMarkName = "CheckGlyph", iconName = "MenuItemIcon";
+#else
+                            const string cType = "Autodesk.Private.Windows.RibbonUtil", ccMarkName = "mCheckMark", iconName = "mIcon";
+#endif
+                            // Původní styl položek (RibbonUtil je interní -> reflexe), nový styl z něj dědí
+                            var cUtil = itemRef.GetType().Assembly.GetType(cType);
+                            var style = cUtil?
+                                .GetMethod("GetGenericResourceStrict", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)?
+                                .Invoke(null, new object[] { "MenuItemStyle" }) as System.Windows.Style;
+                            var menuItemStyle = new System.Windows.Style(typeof(System.Windows.Controls.MenuItem), style);
+                            menuItemStyle.Setters.Add(new System.Windows.EventSetter(System.Windows.FrameworkElement.LoadedEvent,
+                            new System.Windows.RoutedEventHandler((s, e) =>
+                            {
+                                var cMenuItem = (System.Windows.Controls.MenuItem)s;
+                                if (!cMenuItem.IsCheckable && cMenuItem.Template?.FindName(ccMarkName, cMenuItem) is System.Windows.FrameworkElement check
+                                    && check.Parent is System.Windows.FrameworkElement checkColumn)
+                                    checkColumn.Visibility = System.Windows.Visibility.Collapsed;
+                                if (cMenuItem.DataContext is RibbonItem rItem && rItem.LargeImage != null
+                                    && cMenuItem.Icon is System.Windows.Controls.Image cImage
+                                    && cMenuItem.Template?.FindName(iconName, cMenuItem) is System.Windows.FrameworkElement icon)
+                                {
+                                    cImage.Source = rItem.LargeImage;
+                                    icon.Width = icon.Height = 32;
+                                }
+                            })));
+                            var cMenuItemStyleProperty = itemRef.GetType().GetProperty("MenuItemStyle");
+                            if (cMenuItemStyleProperty != null)
+                                cMenuItemStyleProperty.SetValue(itemRef, menuItemStyle);
+                            else if (style != null
+                                && cUtil?.GetField("mGenericResourceDictionary", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null) is System.Windows.ResourceDictionary cGeneric)
+                            {
+                                // AutoCAD 2017-2023: MenuItemStyle chybí, CreateMenuItem bere napevno generický "MenuItemStyle".
+                                // DropDownOpened se volá těsně před vytvořením položek -> generický styl se jen na tu chvíli podstrčí
+                                // a po vytvoření položek (další průchod dispatcheru) se vrátí původní, ostatní menu CADu tak zůstanou beze změny.
+                                ((RibbonListButton)itemRef).DropDownOpened += (s, e) =>
+                                {
+                                    cGeneric["MenuItemStyle"] = menuItemStyle;
+                                    System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => cGeneric["MenuItemStyle"] = style));
+                                };
+                            }
+                        }
                         foreach (RibbonItemDef childDef in item.m_Items)
                         {
                             // Set of rules for each implementation of RibbonListButtonDef
@@ -495,7 +469,16 @@ namespace RibbonXml
                                 ((RibbonListButton)itemRef).Items.Add(childRef);
                         }
                         break;
-                        { } // Little C# hack for better memory management
+                    case RibbonMenuItemDef item:
+                        foreach (RibbonItemDef childDef in item.m_Items)
+                        {
+                            if (!(childDef is RibbonMenuItemDef) && !(childDef is RibbonSeparatorDef))
+                                continue;
+                            RibbonItem childRef = ProcessRibbonItem(childDef, panelDef, $"{cookie}", currentDepth + 1);
+                            if (childRef != null)
+                                ((RibbonMenuItem)itemRef).Items.Add(childRef);
+                        }
+                        break;
                 }
                 RegisterControl(itemRef, itemDef);
                 return itemRef;
@@ -564,33 +547,6 @@ namespace RibbonXml
 #endif
         }
         #endregion
-        /// <summary>
-        /// Represents a contextual Ribbon tab that can be shown for multiple reasons.
-        /// The tab remains visible as long as there is at least one active reason.
-        /// </summary>
-        [XmlOut]
-        public class ContextualRibbonTab : RibbonTab
-        {
-            /// <summary>
-            /// Gets the list of reasons why this tab is currently shown.
-            /// Each reason keeps the tab visible until it is removed or Hidden manually.
-            /// </summary>
-            public List<string> ShowReasons { get; private set; } = new List<string>();
-            public virtual bool CanHide => ShowReasons.Count == 0;
-
-            public void AddShowReason(string reason)
-            {
-                if (!string.IsNullOrWhiteSpace(reason) && !ShowReasons.Contains(reason))
-                    ShowReasons.Add(reason);
-            }
-
-            public void DelShowReason(string reason)
-            {
-                if (!ShowReasons.Contains(reason))
-                    return;
-                ShowReasons.Remove(reason);
-            }
-        }
         private static RibbonXml ptr { get; set; }
         internal static RibbonXml DefPtr(RibbonXml m_Instance)
         {
@@ -614,7 +570,23 @@ namespace RibbonXml
         private readonly Dictionary<string, CommandHandler> _handlers
             = new Dictionary<string, CommandHandler>();
 
+        private readonly List<Assembly> _assemblies = new List<Assembly>();
+
         private string _defaultHandler;
+
+        /// <summary>
+        /// Registers another assembly whose embedded ribbon XML can be created with CreateTab / CreateContextualTab.
+        /// The assembly that calls <see cref="Build"/> is always searched first.
+        /// </summary>
+        /// <returns>Current <see cref="Builder"/> instance.</returns>
+        public Builder RegisterResourceAssembly(Assembly assembly)
+        {
+            if (assembly == null)
+                throw new ArgumentNullException(nameof(assembly));
+            if (!_assemblies.Contains(assembly))
+                _assemblies.Add(assembly);
+            return this;
+        }
 
         /// <summary>
         /// Sets the default command handler type.
@@ -834,8 +806,10 @@ namespace RibbonXml
                         $"--- END OF STACK");
                 }
             }
+            List<Assembly> assemblies = new List<Assembly> { assembly };
+            assemblies.AddRange(_assemblies.Where(a => a != assembly));
             RibbonXml def = new RibbonXml(
-                assembly,
+                assemblies,
                 new Dictionary<string, string>(_controls),
                 new Dictionary<string, CommandHandler>(_handlers),
                 bitMaps,

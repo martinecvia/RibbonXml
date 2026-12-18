@@ -29,6 +29,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)items\RibbonSpinner.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)items\RibbonTextBox.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)RibbonXml.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)RibbonXml.Contextual.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)RibbonItem.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)RibbonPanel.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)RibbonPanelSource.cs" />
