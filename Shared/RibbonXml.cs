@@ -1,5 +1,3 @@
-#define NON_VOLATILE_MEMORY
-
 using System; // Keep for .NET 4.6
 using System.Collections.Generic; // Keep for .NET 4.6
 using System.Linq; // Keep for .NET 4.6
@@ -12,10 +10,22 @@ using System.Net;
 
 using System.Diagnostics;
 
-#region O_PROGRAM_DETERMINE_CAD_PLATFORM 
+using Dispatcher = System.Windows.Threading.Dispatcher;
+using EventSetter = System.Windows.EventSetter;
+using FrameworkElement = System.Windows.FrameworkElement;
+using ResourceDictionary = System.Windows.ResourceDictionary;
+using RoutedEventHandler = System.Windows.RoutedEventHandler;
+using Style = System.Windows.Style;
+using Visibility = System.Windows.Visibility;
+using WpfImage = System.Windows.Controls.Image;
+using WpfMenuItem = System.Windows.Controls.MenuItem;
+
+#region O_PROGRAM_DETERMINE_CAD_PLATFORM
 #if ZWCAD
+using AcApp = ZwSoft.ZwCAD.ApplicationServices;
 using ZwSoft.Windows;
 #else
+using AcApp = Autodesk.AutoCAD.ApplicationServices;
 #if !NET8_0_OR_GREATER
 using Autodesk.Internal.Windows;
 #endif
@@ -56,6 +66,9 @@ namespace RibbonXml
         #endregion
 
         private readonly List<RibbonTab> _tabs = new List<RibbonTab>();
+        // Ribbon instance whose Tabs collection is watched, a new instance (ribbon closed and opened again) is hooked again
+        private RibbonControl _hookedRibbon;
+        private bool _isRibbonWatched = false;
 
         private RibbonControl Ribbon => ComponentManager.Ribbon;
 
@@ -82,7 +95,7 @@ namespace RibbonXml
         public void CreateTabsFromDirectory(string dir = null, string searchPattern = "rp_*.xml")
         {
             dir = dir ?? Path.GetDirectoryName(_lsAssemblies[0].Location);
-            if (Ribbon == null || string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
             try
             {
                 foreach (string lsFile in Directory.GetFiles(dir, searchPattern))
@@ -98,8 +111,10 @@ namespace RibbonXml
                     {
                         throw new InvalidOperationException($"Ribbon file '{lsFile}' can't be loaded.", exception);
                     }
-                    RibbonTab duplicate = Ribbon.Tabs.FirstOrDefault(t => t.Id == RibbonTab__Prefix + tabId
-                        || (!string.IsNullOrEmpty(tabDef.Name) && t.Name == tabDef.Name));
+                    // Our tabs (also the ones waiting for the ribbon) and tabs of the CAD, if the ribbon already exists
+                    RibbonTab duplicate = _tabs.Concat(Ribbon?.Tabs ?? Enumerable.Empty<RibbonTab>())
+                        .FirstOrDefault(t => t.Id == RibbonTab__Prefix + tabId
+                            || (!string.IsNullOrEmpty(tabDef.Name) && t.Name == tabDef.Name));
                     if (duplicate != null)
                         throw new InvalidOperationException($"Ribbon file '{lsFile}' was not loaded, " +
                             $"tab with the same Id or Name already exists (Id='{duplicate.Id}', Name='{duplicate.Name}').");
@@ -205,23 +220,6 @@ namespace RibbonXml
 
         #endregion
         #region PRIVATE
-        /// <summary>
-        /// Ensures that the ribbon system has been properly initialized before use.
-        /// This method is intended to prevent loading via reflection or in unsupported contexts.
-        /// </summary>
-        /// <exception cref="InvalidOperationException">
-        /// Thrown when the ribbon has not been initialized, which may indicate
-        /// improper access such as reflection-based loading or an invalid initialization sequence.
-        /// </exception>
-        private void AssertInitialized()
-        {
-            // Prevent usage in cases where the ribbon is not properly initialized,
-            // such as when loaded via reflection or outside the intended application lifecycle.
-            if (Ribbon == null)
-                throw new InvalidOperationException("Ribbon can't be loaded using reflection or before application initializes properly.");
-        }
-
-        private volatile bool _hasTab = false;
         private T CreateTab<T>(string tabId,
                                string tabName = null,
                                string tabDescription = null) where T : RibbonTab, new()
@@ -231,17 +229,16 @@ namespace RibbonXml
                                RibbonTabDef tabDef,
                                string tabDescription) where T : RibbonTab, new()
         {
-#if NON_VOLATILE_MEMORY
-            AssertInitialized();
-#endif
-            if (Ribbon == null)
-                return new T();
             string Id = tabId ?? throw new ArgumentNullException(nameof(tabId));
-            T tab = (T)Ribbon?.Tabs?.FirstOrDefault(t => t.Id == RibbonTab__Prefix + Id);
+            // Our tabs are searched too, so a tab created before the ribbon existed is not created twice
+            T tab = (T)(_tabs.FirstOrDefault(t => t.Id == RibbonTab__Prefix + Id)
+                ?? Ribbon?.Tabs?.FirstOrDefault(t => t.Id == RibbonTab__Prefix + Id));
             if (tab != null)
                 return tab; // We really don't want to process same tab multiple times,
                             // there is no point in that
             tab = tabDef?.Transform(new T()) ?? new T();
+            // Without the ribbon (not created yet, or turned off) the tab is built anyway
+            // and added to the ribbon by WatchRibbon once the ribbon exists
             Ribbon?.Tabs?.Add(tab);
             tab.Id = RibbonTab__Prefix + Id;  // We want to mark these tabs as ours
                                               // For further compatibility and to prevent being overriden.
@@ -285,36 +282,69 @@ namespace RibbonXml
             tab.IsContextualTab = false;
             if (tabDef != null)
                 RegisterControl(tab, tabDef);
-            if (!_hasTab)
-            {
-                if (Ribbon != null)
-                {
-                    // We want to keep our tabs displayed at all costs
-                    Ribbon.Tabs.CollectionChanged += (s, e) =>
-                    {
-                        // The contents of the collection changed dramatically
-                        if (e.Action != NotifyCollectionChangedAction.Reset)
-                            return;
-                        if (_tabs.Count == 0 || Ribbon == null)
-                            return;
-                        // Defer to avoid reentrancy
-                        Ribbon?.Dispatcher?.BeginInvoke(new Action(() =>
-                        {
-                            if (Ribbon == null) return;
-                            foreach (RibbonTab reAdd in _tabs)
-                            {
-                                // If for some reason tab still exists, ignore it
-                                if (Ribbon.Tabs.Contains(reAdd))
-                                    continue;
-                                Ribbon.Tabs.Add(reAdd);
-                            }
-                        }));
-                    };
-                    _hasTab = true;
-                }
-            }
             _tabs.Add(tab);
+            WatchRibbon();
             return tab;
+        }
+
+        /// <summary>
+        /// We want to keep our tabs displayed at all costs, the tabs are added (again) to the ribbon when:
+        /// - the ribbon is created (it did not exist when the tabs were created, or it was closed and opened again),
+        /// - the contents of the ribbon tabs changed dramatically (Reset),
+        /// - the workspace changed (WSCURRENT), the CAD may drop tabs it does not know.
+        /// Hooked once, on the first created tab.
+        /// </summary>
+        private void WatchRibbon()
+        {
+            if (!_isRibbonWatched)
+            {
+                _isRibbonWatched = true;
+                ComponentManager.PropertyChanged += (s, e) =>
+                {
+                    if (e.PropertyName == "Ribbon")
+                        HookRibbon();
+                };
+                AcApp.Core.Application.SystemVariableChanged += (s, e) =>
+                {
+                    if (string.Equals(e.Name, "WSCURRENT", StringComparison.OrdinalIgnoreCase))
+                        RestoreTabs();
+                };
+            }
+            HookRibbon();
+        }
+
+        private void HookRibbon()
+        {
+            RibbonControl ribbon = Ribbon;
+            if (ribbon == null || ribbon == _hookedRibbon)
+                return;
+            _hookedRibbon = ribbon;
+            ribbon.Tabs.CollectionChanged += (s, e) =>
+            {
+                // The contents of the collection changed dramatically
+                if (e.Action == NotifyCollectionChangedAction.Reset)
+                    // Defer to avoid reentrancy
+                    ribbon.Dispatcher?.BeginInvoke(new Action(RestoreTabs));
+            };
+            // Tabs created before this ribbon instance existed
+            RestoreTabs();
+            // Contextual tabs created without the ribbon could not copy the theme of the CAD contextual tabs
+            foreach (ContextualRibbonTab contextualTab in _tabs.OfType<ContextualRibbonTab>())
+                ApplyOlderTheme(contextualTab);
+        }
+
+        private void RestoreTabs()
+        {
+            RibbonControl ribbon = Ribbon;
+            if (ribbon == null || _tabs.Count == 0)
+                return;
+            foreach (RibbonTab reAdd in _tabs)
+            {
+                // If for some reason tab still exists, ignore it
+                if (ribbon.Tabs.Contains(reAdd))
+                    continue;
+                ribbon.Tabs.Add(reAdd);
+            }
         }
 
         // Searches embedded XML in all registered assemblies, the first match wins
@@ -352,6 +382,27 @@ namespace RibbonXml
             {
                 itemDef.Cookie = itemDef.Cookie.Replace("%Parent", cookie);
                 RibbonItem itemRef = itemDef.Transform(RibbonItemDef.ItemsFactory[itemDef.GetType()]());
+                // Rich tooltip replaces the plain ToolTip attribute
+                switch (itemDef.m_ToolTipDef)
+                {
+                    case RibbonToolTipBaseDef.RibbonToolTipDef toolTip:
+                        itemRef.ToolTip = toolTip.Transform(new RibbonToolTip());
+                        break;
+                    case RibbonToolTipBaseDef.PreviewToolTipDef toolTip:
+                        itemRef.ToolTip = toolTip.Transform(new PreviewToolTip());
+                        break;
+                    // Without a tooltip the CAD creates one from Name, Text and Description, always with F1 help,
+                    // so the same tooltip is created here without it
+                    case null when itemDef.ToolTip == null && itemDef.IsToolTipEnabled
+                                   && !string.IsNullOrWhiteSpace(itemDef.Name ?? itemDef.Text):
+                        itemRef.ToolTip = new RibbonToolTip
+                        {
+                            Title = (itemDef.Name ?? itemDef.Text).Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' '),
+                            Content = itemDef.Description,
+                            IsHelpEnabled = false
+                        };
+                        break;
+                }
                 switch (itemDef)
                 {
                     case RibbonRowPanelDef item:
@@ -400,55 +451,10 @@ namespace RibbonXml
                         }
                         break;
                     case RibbonListButtonDef item:
-                        // RibbonMenuButton: položky bez sloupce pro zaškrtávátko a s 32px ikonou z LargeImage.
-                        // RibbonListButton.MenuItemStyle je v AdWindows až od AutoCAD 2024 (ZdWindows ho má) -> nastavuje se přes reflexi.
                         if (item is RibbonListButtonDef.RibbonMenuButtonDef)
-                        {
-#if ZWCAD
-                            const string cType = "ZwSoft.Private.Windows.RibbonUtil", ccMarkName = "CheckGlyph", iconName = "MenuItemIcon";
-#else
-                            const string cType = "Autodesk.Private.Windows.RibbonUtil", ccMarkName = "mCheckMark", iconName = "mIcon";
-#endif
-                            // Původní styl položek (RibbonUtil je interní -> reflexe), nový styl z něj dědí
-                            var cUtil = itemRef.GetType().Assembly.GetType(cType);
-                            var style = cUtil?
-                                .GetMethod("GetGenericResourceStrict", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)?
-                                .Invoke(null, new object[] { "MenuItemStyle" }) as System.Windows.Style;
-                            var menuItemStyle = new System.Windows.Style(typeof(System.Windows.Controls.MenuItem), style);
-                            menuItemStyle.Setters.Add(new System.Windows.EventSetter(System.Windows.FrameworkElement.LoadedEvent,
-                            new System.Windows.RoutedEventHandler((s, e) =>
-                            {
-                                var cMenuItem = (System.Windows.Controls.MenuItem)s;
-                                if (!cMenuItem.IsCheckable && cMenuItem.Template?.FindName(ccMarkName, cMenuItem) is System.Windows.FrameworkElement check
-                                    && check.Parent is System.Windows.FrameworkElement checkColumn)
-                                    checkColumn.Visibility = System.Windows.Visibility.Collapsed;
-                                if (cMenuItem.DataContext is RibbonItem rItem && rItem.LargeImage != null
-                                    && cMenuItem.Icon is System.Windows.Controls.Image cImage
-                                    && cMenuItem.Template?.FindName(iconName, cMenuItem) is System.Windows.FrameworkElement icon)
-                                {
-                                    cImage.Source = rItem.LargeImage;
-                                    icon.Width = icon.Height = 32;
-                                }
-                            })));
-                            var cMenuItemStyleProperty = itemRef.GetType().GetProperty("MenuItemStyle");
-                            if (cMenuItemStyleProperty != null)
-                                cMenuItemStyleProperty.SetValue(itemRef, menuItemStyle);
-                            else if (style != null
-                                && cUtil?.GetField("mGenericResourceDictionary", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null) is System.Windows.ResourceDictionary cGeneric)
-                            {
-                                // AutoCAD 2017-2023: MenuItemStyle chybí, CreateMenuItem bere napevno generický "MenuItemStyle".
-                                // DropDownOpened se volá těsně před vytvořením položek -> generický styl se jen na tu chvíli podstrčí
-                                // a po vytvoření položek (další průchod dispatcheru) se vrátí původní, ostatní menu CADu tak zůstanou beze změny.
-                                ((RibbonListButton)itemRef).DropDownOpened += (s, e) =>
-                                {
-                                    cGeneric["MenuItemStyle"] = menuItemStyle;
-                                    System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => cGeneric["MenuItemStyle"] = style));
-                                };
-                            }
-                        }
+                            HandleRibbonMenuButton((RibbonListButton)itemRef);
                         foreach (RibbonItemDef childDef in item.m_Items)
                         {
-                            // Set of rules for each implementation of RibbonListButtonDef
                             switch (item)
                             {
                                 case RibbonListButtonDef.RibbonMenuButtonDef _:
@@ -484,6 +490,57 @@ namespace RibbonXml
                 return itemRef;
             }
             return null;
+        }
+
+        const BindingFlags staticMembers = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
+        private static void HandleRibbonMenuButton(RibbonListButton button)
+        {
+#if ZWCAD
+            const string utilTypeName = "ZwSoft.Private.Windows.RibbonUtil", checkMarkName = "CheckGlyph", iconName = "MenuItemIcon";
+#else
+            const string utilTypeName = "Autodesk.Private.Windows.RibbonUtil", checkMarkName = "mCheckMark", iconName = "mIcon";
+#endif
+            Type util = button.GetType().Assembly.GetType(utilTypeName);
+            if (util == null) return;
+
+            var strict = util.GetMethod("GetGenericResourceStrict", staticMembers)?.Invoke(null, new object[] { "MenuItemStyle" }) as Style;
+            Style menuItemStyle = new Style(typeof(WpfMenuItem), strict);
+            menuItemStyle.Setters.Add(new EventSetter(FrameworkElement.LoadedEvent, new RoutedEventHandler((sender, _) =>
+            {
+                WpfMenuItem menuItem = (WpfMenuItem)sender;
+
+                if (!menuItem.IsCheckable 
+                && menuItem.Template?.FindName(checkMarkName, menuItem) is FrameworkElement checkMark
+                && checkMark.Parent is FrameworkElement checkColumn)
+                checkColumn.Visibility = Visibility.Collapsed;
+
+                if (!(menuItem.DataContext is RibbonItem item) || item.LargeImage == null) return;
+                if (!(menuItem.Icon is WpfImage image) || !(menuItem.Template?.FindName(iconName, menuItem) is FrameworkElement icon)) return;
+                image.Source = item.LargeImage;
+                icon.Width = icon.Height = 32;
+            })));
+
+#if ZWCAD
+            if (util.GetProperty("GenericResourceDictionary", staticMembers)?.GetValue(null) 
+            is ResourceDictionary zwStyleDictionary && !zwStyleDictionary.Contains("DisabledImageOpacity"))
+                zwStyleDictionary["DisabledImageOpacity"] = 0.4;
+#endif
+
+            PropertyInfo menuItemStyleProperty = button.GetType().GetProperty("MenuItemStyle");
+            if (menuItemStyleProperty != null)
+            {
+                menuItemStyleProperty.SetValue(button, menuItemStyle);
+                return;
+            }
+
+            if (strict == null || !(util.GetField("mGenericResourceDictionary", staticMembers)?.GetValue(null) 
+                is ResourceDictionary styleDictionary))
+                return;
+            button.DropDownOpened += (sender, _) =>
+            {
+                styleDictionary["MenuItemStyle"] = menuItemStyle;
+                Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => styleDictionary["MenuItemStyle"] = strict));
+            };
         }
 
         private void RegisterControl(object itemRef, RibbonBase itemDef)

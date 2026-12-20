@@ -53,8 +53,8 @@ namespace RibbonXml
                                         string tabDescription = null) where T : ContextualRibbonTab, new()
         {
             string Id = tabId ?? throw new ArgumentNullException(nameof(tabId));
-            T tab = (T)Ribbon?.Tabs?
-                .FirstOrDefault(t => t is T _contextualTab && t.Id == RibbonTab__Prefix + Id);
+            T tab = (T)(_tabs.FirstOrDefault(t => t is T && t.Id == RibbonTab__Prefix + Id)
+                ?? Ribbon?.Tabs?.FirstOrDefault(t => t is T _contextualTab && t.Id == RibbonTab__Prefix + Id));
             if (tab != null)
                 return tab;
             tab = CreateTab<T>(tabId, tabName, tabDescription);

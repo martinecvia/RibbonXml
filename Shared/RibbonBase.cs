@@ -114,6 +114,9 @@ namespace RibbonXml
             {
                 if (!sourceProperty.CanRead)
                     continue; // Very weird? Must be manipulated in memory
+                // Tooltips of the CAD have no Id
+                if (source is RibbonToolTipBaseDef && sourceProperty.Name == nameof(Id))
+                    continue;
                 try
                 {
                     // Since we are supporting multiple versions of CAD

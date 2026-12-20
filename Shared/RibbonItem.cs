@@ -341,6 +341,10 @@ namespace RibbonXml
             set { Tag = value?.Value; }
         }
 
+        [XmlElement("RibbonToolTip", typeof(RibbonToolTipBaseDef.RibbonToolTipDef))]
+        [XmlElement("PreviewToolTip", typeof(RibbonToolTipBaseDef.PreviewToolTipDef))]
+        public RibbonToolTipBaseDef m_ToolTipDef { get; set; } = null;
+
         [XmlAttribute("IsToolTipEnabled")]
         public string m_IsToolTipEnabledSerializable
         {

@@ -35,6 +35,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)RibbonPanelSource.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)RibbonSubPanelSource.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)RibbonTab.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)RibbonToolTip.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)XmlOutAttribute.cs" />
   </ItemGroup>
   <ItemGroup>
