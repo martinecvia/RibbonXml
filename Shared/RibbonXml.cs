@@ -90,7 +90,7 @@ namespace RibbonXml
         /// Thrown when a file can't be deserialized or its Id or Name collides with an existing tab.
         /// Files processed before the failing one stay loaded.
         /// </exception>
-        /// <param name="directory">Directory to search, <c>null</c> = directory of the assembly that built this instance.</param>
+        /// <param name="dir">Directory to search, <c>null</c> = directory of the assembly that built this instance.</param>
         /// <param name="searchPattern">File mask of loaded XML files.</param>
         public void CreateTabsFromDirectory(string dir = null, string searchPattern = "rp_*.xml")
         {
