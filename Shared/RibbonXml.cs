@@ -762,8 +762,8 @@ namespace RibbonXml
                         }
                         else if (var0.Scheme.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                         {
-                            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
 #pragma warning disable SYSLIB0014 // WebRequest, HttpWebRequest, ServicePoint, WebClient jsou zastaralé
+                            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                             using (WebClient client = new WebClient())
                             {
                                 byte[] data = client.DownloadData(var0);

@@ -2,6 +2,7 @@ using System; // Keep for .NET 4.6
 using System.Collections.Generic; // Keep for .NET 4.6
 using System.Linq; // Keep for .NET 4.6
 using System.Xml.Serialization;
+using DispatcherPriority = System.Windows.Threading.DispatcherPriority;
 
 #region O_PROGRAM_DETERMINE_CAD_PLATFORM
 #if ZWCAD
@@ -27,6 +28,8 @@ namespace RibbonXml
         private readonly Dictionary<Tuple<string, string>, Func<SelectionSet, bool>> _contextualTabConditions
             = new Dictionary<Tuple<string, string>, Func<SelectionSet, bool>>();
         private bool _isIdleHooked = false;
+        // Last contextual tab the user had active, restored when CAD hides it on its own
+        private ContextualRibbonTab _lastActiveContextualTab = null;
 
         public ContextualRibbonTab CreateContextualTab(string tabId, string tabName = null, string tabDescription = null)
             => CreateContextualTab<ContextualRibbonTab>(tabId, tabName, tabDescription);
@@ -61,6 +64,35 @@ namespace RibbonXml
             tab.IsVisible = false;
             tab.IsContextualTab = true;
             ApplyOlderTheme(tab);
+            // CAD hides contextual tabs on its own (command start/end, selection change),
+            // show them again before the ribbon gets rendered, so the tab does not blink
+            tab.PropertyChanged += (sender, e) =>
+            {
+                if (e.PropertyName != nameof(RibbonTab.IsVisible) || tab.IsVisible || Ribbon == null)
+                    return;
+                lock (_contextualLock)
+                {
+                    if (!_activeContextualTabs.ContainsKey(tab.Id))
+                        return; // Hidden by us
+                }
+                Ribbon.Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                {
+                    lock (_contextualLock)
+                    {
+                        if (!_activeContextualTabs.ContainsKey(tab.Id))
+                            return;
+                    }
+                    if (Ribbon == null || tab.IsVisible || !Ribbon.Tabs.Contains(tab))
+                        return;
+                    bool wasActive = tab == _lastActiveContextualTab;
+                    RibbonTab activeTab = Ribbon.ActiveTab;
+                    Ribbon.ShowContextualTab(tab, false, wasActive);
+                    if (wasActive)
+                        tab.IsActive = true;
+                    else if (activeTab != null && Ribbon.ActiveTab != activeTab && Ribbon.Tabs.Contains(activeTab))
+                        Ribbon.ActiveTab = activeTab;
+                }));
+            };
             return tab;
         }
 
@@ -80,6 +112,8 @@ namespace RibbonXml
                     return;
                 _contextualTab.ShowReasons.Clear();
                 _activeContextualTabs.Remove(_contextualId);
+                if (_lastActiveContextualTab == _contextualTab)
+                    _lastActiveContextualTab = null;
                 ScheduleContextualUpdate(_contextualId, show: false);
             }
         }
@@ -192,18 +226,26 @@ namespace RibbonXml
                 Ribbon.ShowContextualTab(_contextualTab, false, true);
                 _contextualTab.IsActive = true;
             }
-            // Tabs hidden by the CAD itself are shown again, without changing the active tab
+            // Tabs hidden by the CAD itself are shown again, active one is activated again
             foreach (ContextualRibbonTab _contextualTab in active)
             {
                 if (_contextualTab.IsVisible || !Ribbon.Tabs.Contains(_contextualTab))
                     continue;
+                bool wasActive = _contextualTab == _lastActiveContextualTab;
                 RibbonTab activeTab = Ribbon.ActiveTab;
                 if (!_contextualTab.IsContextualTab)
                     _contextualTab.IsContextualTab = true;
-                Ribbon.ShowContextualTab(_contextualTab, false, false);
-                if (activeTab != null && Ribbon.ActiveTab != activeTab && Ribbon.Tabs.Contains(activeTab))
+                Ribbon.ShowContextualTab(_contextualTab, false, wasActive);
+                if (wasActive)
+                    _contextualTab.IsActive = true;
+                else if (activeTab != null && Ribbon.ActiveTab != activeTab && Ribbon.Tabs.Contains(activeTab))
                     Ribbon.ActiveTab = activeTab;
             }
+            // Remember which contextual tab is active; forget it once the user switches to another tab himself
+            if (Ribbon.ActiveTab is ContextualRibbonTab _activeContextual && _activeContextualTabs.ContainsValue(_activeContextual))
+                _lastActiveContextualTab = _activeContextual;
+            else if (_activeContextualTabs.Values.All(t => t.IsVisible))
+                _lastActiveContextualTab = null;
         }
 
         /// <summary>
