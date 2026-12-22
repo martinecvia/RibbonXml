@@ -1,7 +1,6 @@
 using System; // Keep for .NET 4.6
 using System.Collections.Generic; // Keep for .NET 4.6
 using System.Linq; // Keep for .NET 4.6
-using System.Xml.Serialization;
 using DispatcherPriority = System.Windows.Threading.DispatcherPriority;
 
 #region O_PROGRAM_DETERMINE_CAD_PLATFORM
@@ -84,7 +83,8 @@ namespace RibbonXml
                     }
                     if (Ribbon == null || tab.IsVisible || !Ribbon.Tabs.Contains(tab))
                         return;
-                    bool wasActive = tab == _lastActiveContextualTab;
+                    // Don't steal activation from a contextual tab
+                    bool wasActive = tab == _lastActiveContextualTab && Ribbon.ActiveTab?.IsContextualTab != true;
                     RibbonTab activeTab = Ribbon.ActiveTab;
                     Ribbon.ShowContextualTab(tab, false, wasActive);
                     if (wasActive)
@@ -231,7 +231,7 @@ namespace RibbonXml
             {
                 if (_contextualTab.IsVisible || !Ribbon.Tabs.Contains(_contextualTab))
                     continue;
-                bool wasActive = _contextualTab == _lastActiveContextualTab;
+                bool wasActive = _contextualTab == _lastActiveContextualTab && Ribbon.ActiveTab?.IsContextualTab != true;
                 RibbonTab activeTab = Ribbon.ActiveTab;
                 if (!_contextualTab.IsContextualTab)
                     _contextualTab.IsContextualTab = true;
@@ -244,7 +244,8 @@ namespace RibbonXml
             // Remember which contextual tab is active; forget it once the user switches to another tab himself
             if (Ribbon.ActiveTab is ContextualRibbonTab _activeContextual && _activeContextualTabs.ContainsValue(_activeContextual))
                 _lastActiveContextualTab = _activeContextual;
-            else if (_activeContextualTabs.Values.All(t => t.IsVisible))
+            // While CAD's own contextual tab is active, keep ours remembered, so it gets activated again once CAD's tab closes
+            else if (Ribbon.ActiveTab?.IsContextualTab != true && _activeContextualTabs.Values.All(t => t.IsVisible))
                 _lastActiveContextualTab = null;
         }
 
